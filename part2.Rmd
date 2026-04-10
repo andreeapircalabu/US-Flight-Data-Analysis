@@ -1,0 +1,432 @@
+---
+title: "ST2195 Coursework — Part 2: US Flight Data Analysis (2004–2008)"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    latex_engine: xelatex
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", fig.width = 7, fig.height = 4,
+                      out.width = "\\linewidth")
+```
+
+# Overview
+
+**Dataset:** ASA 2009 Statistical Computing & Graphics Data Expo  
+**Source:** <https://doi.org/10.7910/DVN/HG7NV7>  
+**Years selected:** 2004–2008
+
+## Required Data Files
+
+Download from Harvard Dataverse and place in the `data/` subfolder (same directory as this Rmd):
+
+- `data/2004.csv.bz2` … `data/2008.csv.bz2`  (annual flight records, bzip2-compressed)
+- `data/plane-data.csv`                       (aircraft manufacture year)
+- `data/airports.csv`                         (airport IATA code, lat, lon)
+
+**Note:** R reads `.bz2` files via `bzfile()` connections — no manual decompression needed.
+
+The database `data/flights.db` is created automatically on first run.
+
+# Setup
+
+```{r libraries}
+library(DBI)
+library(RSQLite)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(glmnet)
+
+YEARS    <- 2004:2008
+DATA_DIR <- "data"
+DB_PATH  <- file.path(DATA_DIR, "flights.db")
+
+cat("Libraries loaded.\n")
+cat(sprintf("Database path: %s\n", DB_PATH))
+```
+
+# Step 1: Build SQLite Database
+
+```{r build_db}
+FLIGHT_COLS <- c(
+  "Year", "Month", "DayofMonth", "DayOfWeek",
+  "CRSDepTime", "CRSArrTime", "UniqueCarrier",
+  "TailNum", "ArrDelay", "DepDelay",
+  "Origin", "Dest", "Distance", "Diverted", "Cancelled"
+)
+
+build_database <- function() {
+  conn <- dbConnect(SQLite(), DB_PATH)
+  on.exit(dbDisconnect(conn))
+
+  if (dbExistsTable(conn, "flights")) dbRemoveTable(conn, "flights")
+
+  cat("Importing flight CSVs (.bz2) ...\n")
+  for (year in YEARS) {
+    csv_path <- file.path(DATA_DIR, paste0(year, ".csv.bz2"))
+    if (!file.exists(csv_path)) {
+      cat(sprintf("  WARNING: %s not found — skipping.\n", csv_path))
+      next
+    }
+    cat(sprintf("  Loading %d.csv.bz2 ... ", year))
+
+    # bzfile() opens bzip2-compressed files transparently in base R
+    df_year <- read.csv(bzfile(csv_path), header = TRUE,
+                        colClasses = "character")
+    cols_present <- intersect(FLIGHT_COLS, names(df_year))
+    dbWriteTable(conn, "flights", df_year[, cols_present],
+                 append = TRUE, overwrite = FALSE)
+    cat(sprintf("%s rows\n", format(nrow(df_year), big.mark = ",")))
+  }
+
+  cat("Creating indexes ...\n")
+  dbExecute(conn, "CREATE INDEX IF NOT EXISTS idx_year    ON flights(Year)")
+  dbExecute(conn, "CREATE INDEX IF NOT EXISTS idx_tailnum ON flights(TailNum)")
+  dbExecute(conn, "CREATE INDEX IF NOT EXISTS idx_origin  ON flights(Origin)")
+  dbExecute(conn, "CREATE INDEX IF NOT EXISTS idx_dest    ON flights(Dest)")
+
+  # --- planes ---
+  planes_path <- file.path(DATA_DIR, "plane-data.csv")
+  if (file.exists(planes_path)) {
+    planes <- read.csv(planes_path, colClasses = "character", fileEncoding = "latin1")
+    dbWriteTable(conn, "planes", planes, overwrite = TRUE)
+    cat("Imported plane-data.csv\n")
+  } else {
+    cat("WARNING: plane-data.csv not found.\n")
+  }
+
+  # --- airports ---
+  airports_path <- file.path(DATA_DIR, "airports.csv")
+  if (file.exists(airports_path)) {
+    airports <- read.csv(airports_path, colClasses = "character", fileEncoding = "latin1")
+    dbWriteTable(conn, "airports", airports, overwrite = TRUE)
+    cat("Imported airports.csv\n")
+  } else {
+    cat("WARNING: airports.csv not found.\n")
+  }
+
+  cat("Database build complete.\n")
+}
+
+
+if (!file.exists(DB_PATH)) {
+  build_database()
+} else {
+  cat(sprintf("Database already exists at %s — skipping import.\n", DB_PATH))
+}
+```
+
+```{r db_check}
+conn <- dbConnect(SQLite(), DB_PATH)
+
+counts <- dbGetQuery(conn,
+  "SELECT Year, COUNT(*) AS n FROM flights GROUP BY Year ORDER BY Year")
+cat("Row counts per year:\n")
+print(counts)
+```
+
+---
+
+# Question (a): Best Times and Days of Week to Minimise Delays
+
+We compute average departure delay by **day of week** and **departure hour** for each year.
+Only non-cancelled flights with non-missing delay values are included.
+
+```{r part_a_query}
+DAY_LABELS <- c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+sql_a <- "
+SELECT
+    CAST(Year       AS INTEGER)              AS Year,
+    CAST(DayOfWeek  AS INTEGER)              AS DayOfWeek,
+    CAST(CRSDepTime AS INTEGER) / 100        AS DepHour,
+    AVG(CAST(DepDelay AS REAL))              AS AvgDepDelay,
+    COUNT(*)                                 AS Flights
+FROM flights
+WHERE Cancelled = '0'
+  AND DepDelay  IS NOT NULL
+  AND CAST(CRSDepTime AS INTEGER) BETWEEN 0 AND 2359
+GROUP BY Year, DayOfWeek, DepHour
+ORDER BY Year, DayOfWeek, DepHour
+"
+
+df_a <- dbGetQuery(conn, sql_a)
+df_a$DayLabel <- factor(DAY_LABELS[df_a$DayOfWeek], levels = DAY_LABELS)
+
+cat(sprintf("Loaded %s (Year, DayOfWeek, DepHour) combinations.\n",
+            format(nrow(df_a), big.mark = ",")))
+```
+
+```{r part_a_best}
+# Best day of week per year
+best_day <- df_a %>%
+  group_by(Year, DayOfWeek, DayLabel) %>%
+  summarise(AvgDelay = mean(AvgDepDelay), .groups = "drop") %>%
+  group_by(Year) %>%
+  slice_min(AvgDelay, n = 1) %>%
+  ungroup()
+
+cat("Best day of week per year (lowest avg departure delay):\n")
+print(best_day[, c("Year", "DayLabel", "AvgDelay")])
+
+# Best departure hour per year
+best_hour <- df_a %>%
+  group_by(Year, DepHour) %>%
+  summarise(AvgDelay = mean(AvgDepDelay), .groups = "drop") %>%
+  group_by(Year) %>%
+  slice_min(AvgDelay, n = 1) %>%
+  ungroup()
+
+cat("\nBest departure hour per year:\n")
+print(best_hour[, c("Year", "DepHour", "AvgDelay")])
+```
+
+```{r part_a_heatmap_day, fig.width=7, fig.height=5}
+day_summary <- df_a %>%
+  group_by(Year, DayLabel) %>%
+  summarise(AvgDelay = mean(AvgDepDelay), .groups = "drop")
+
+ggplot(day_summary, aes(x = DayLabel, y = factor(Year), fill = AvgDelay)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(AvgDelay, 1)), size = 3.5) +
+  scale_fill_gradient2(low = "green4", mid = "lightyellow",
+                       high = "red3", midpoint = median(day_summary$AvgDelay),
+                       name = "Avg Delay\n(min)") +
+  labs(
+    title = "Average Departure Delay by Day of Week (2004–2008)",
+    x = "Day of Week", y = "Year"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r part_a_heatmap_hour, fig.width=7, fig.height=5}
+hour_summary <- df_a %>%
+  group_by(Year, DepHour) %>%
+  summarise(AvgDelay = mean(AvgDepDelay), .groups = "drop")
+
+ggplot(hour_summary, aes(x = factor(DepHour), y = factor(Year), fill = AvgDelay)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "green4", mid = "lightyellow",
+                       high = "red3", midpoint = 0,
+                       name = "Avg Delay\n(min)") +
+  labs(
+    title = "Average Departure Delay by Scheduled Departure Hour (2004–2008)",
+    x = "Departure Hour (local)", y = "Year"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+---
+
+# Question (b): Do Older Planes Suffer More Delays?
+
+Plane age is computed as `flight year − plane manufacture year` using `plane-data.csv`.
+
+```{r part_b_query}
+sql_b <- "
+SELECT
+    CAST(f.Year AS INTEGER)                            AS Year,
+    CAST(f.Year AS INTEGER) - CAST(p.year AS INTEGER)  AS PlaneAge,
+    CAST(f.DepDelay AS REAL)                           AS DepDelay
+FROM flights f
+JOIN planes  p ON f.TailNum = p.tailnum
+WHERE f.Cancelled  = '0'
+  AND f.DepDelay   IS NOT NULL
+  AND p.year        IS NOT NULL
+  AND CAST(p.year AS INTEGER) BETWEEN 1940 AND 2008
+"
+
+df_b <- dbGetQuery(conn, sql_b)
+
+# Sensible age range
+df_b <- df_b[df_b$PlaneAge >= 0 & df_b$PlaneAge <= 50, ]
+
+cat(sprintf("Records after join & filter: %s\n",
+            format(nrow(df_b), big.mark = ",")))
+```
+
+```{r part_b_correlation}
+cat("Pearson correlation (PlaneAge vs DepDelay) per year:\n")
+cat(strrep("-", 40), "\n")
+for (yr in YEARS) {
+  sub  <- df_b[df_b$Year == yr, ]
+  corr <- cor(sub$PlaneAge, sub$DepDelay, use = "complete.obs")
+  cat(sprintf("  %d:  r = %+.4f\n", yr, corr))
+}
+```
+
+```{r part_b_plot, fig.width=7, fig.height=5}
+age_delay <- df_b %>%
+  group_by(Year, PlaneAge) %>%
+  summarise(AvgDepDelay = mean(DepDelay, na.rm = TRUE), .groups = "drop")
+
+ggplot(age_delay, aes(x = PlaneAge, y = AvgDepDelay)) +
+  geom_point(alpha = 0.5, color = "steelblue", size = 1.5) +
+  geom_smooth(method = "lm", se = TRUE, color = "red", linewidth = 1.2) +
+  facet_wrap(~Year, nrow = 1) +
+  labs(
+    title = "Average Departure Delay vs Plane Age by Year (2004–2008)",
+    x     = "Plane Age (years)",
+    y     = "Avg Departure Delay (min)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(strip.text = element_text(face = "bold", size = 13))
+```
+
+---
+
+# Question (c): Logistic Regression for P(Flight Diverted)
+
+**Target:** `Diverted` (0 / 1)
+
+**Features:**
+- Date attributes: Month, DayofMonth, DayOfWeek
+- Scheduled times: CRSDepTime, CRSArrTime
+- Airport coordinates: Origin lat/lon, Dest lat/lon (from `airports.csv`)
+- Distance
+- Carrier (UniqueCarrier) — dummy-coded
+
+```{r part_c_data}
+sql_c <- "
+SELECT
+    CAST(Year       AS INTEGER)  AS Year,
+    CAST(Month      AS INTEGER)  AS Month,
+    CAST(DayofMonth AS INTEGER)  AS DayofMonth,
+    CAST(DayOfWeek  AS INTEGER)  AS DayOfWeek,
+    CAST(CRSDepTime AS INTEGER)  AS CRSDepTime,
+    CAST(CRSArrTime AS INTEGER)  AS CRSArrTime,
+    UniqueCarrier,
+    Origin,
+    Dest,
+    CAST(Distance   AS REAL)     AS Distance,
+    CAST(Diverted   AS INTEGER)  AS Diverted
+FROM flights
+WHERE Cancelled = '0'
+  AND Diverted  IS NOT NULL
+"
+
+df_c <- dbGetQuery(conn, sql_c)
+cat(sprintf("Total records: %s\n", format(nrow(df_c), big.mark = ",")))
+cat(sprintf("Diversion rate: %.3f%%\n", mean(df_c$Diverted) * 100))
+```
+
+```{r part_c_airports}
+airports_df <- dbGetQuery(conn, "SELECT iata, lat, long FROM airports")
+airports_df$lat  <- as.numeric(airports_df$lat)
+airports_df$long <- as.numeric(airports_df$long)
+airports_df <- airports_df[complete.cases(airports_df), ]
+
+# Join coordinates
+df_c <- df_c %>%
+  left_join(airports_df %>% rename(Origin = iata, OriginLat = lat, OriginLon = long),
+            by = "Origin") %>%
+  left_join(airports_df %>% rename(Dest   = iata, DestLat   = lat, DestLon   = long),
+            by = "Dest")
+
+NUMERIC_FEATURES <- c(
+  "Month", "DayofMonth", "DayOfWeek",
+  "CRSDepTime", "CRSArrTime",
+  "OriginLat", "OriginLon", "DestLat", "DestLon",
+  "Distance"
+)
+cat("Feature set:", paste(NUMERIC_FEATURES, collapse = ", "), "\n")
+```
+
+```{r part_c_models}
+coef_list <- list()
+
+for (yr in YEARS) {
+  cat(sprintf("\n--- Fitting logistic regression for %d ---\n", yr))
+  sub <- df_c[df_c$Year == yr, ]
+
+  # One-hot encode carrier
+  carrier_dummy <- model.matrix(~ UniqueCarrier - 1, data = sub)
+  colnames(carrier_dummy) <- paste0("Carrier_", colnames(carrier_dummy))
+
+  X <- cbind(
+    sub[, NUMERIC_FEATURES],
+    as.data.frame(carrier_dummy)
+  )
+  y <- sub$Diverted
+
+  complete_rows <- complete.cases(X, y)
+  X <- X[complete_rows, ]
+  y <- y[complete_rows]
+
+  cat(sprintf("  Samples: %s  |  Diversions: %d  (%.3f%%)\n",
+              format(nrow(X), big.mark = ","), sum(y), mean(y) * 100))
+
+  # Scale numeric features
+  X_scaled <- X
+  X_scaled[, NUMERIC_FEATURES] <- scale(X[, NUMERIC_FEATURES])
+
+  # Fit logistic regression (glm)
+  fit <- glm(y ~ ., data = X_scaled, family = binomial(link = "logit"),
+             control = glm.control(maxit = 100))
+
+  # Extract numeric feature coefficients only
+  coefs <- coef(fit)[NUMERIC_FEATURES]
+  coef_list[[as.character(yr)]] <- coefs
+
+  cat(sprintf("  Converged: %s  |  Intercept: %.4f\n",
+              fit$converged, coef(fit)["(Intercept)"]))
+}
+
+# Build coefficient data frame
+coef_df <- do.call(rbind, lapply(names(coef_list), function(yr) {
+  c(Year = as.integer(yr), coef_list[[yr]])
+}))
+coef_df        <- as.data.frame(coef_df)
+coef_df$Year   <- as.integer(coef_df$Year)
+
+cat("\nCoefficients (numeric features, standardised):\n")
+print(round(coef_df, 4))
+```
+
+```{r part_c_bar, fig.width=7, fig.height=5}
+coef_long <- coef_df %>%
+  pivot_longer(-Year, names_to = "Feature", values_to = "Coefficient")
+
+ggplot(coef_long, aes(x = Feature, y = Coefficient, fill = factor(Year))) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8),
+           width = 0.7, alpha = 0.85) +
+  geom_hline(yintercept = 0, color = "black", linewidth = 0.6) +
+  scale_fill_brewer(palette = "Set1", name = "Year") +
+  labs(
+    title    = "Logistic Regression Coefficients for P(Diverted) — 2004–2008",
+    subtitle = "Numeric features only, standardised",
+    x        = "Feature",
+    y        = "Standardised Coefficient"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x  = element_text(angle = 35, hjust = 1, size = 10),
+    legend.position = "top"
+  )
+```
+
+```{r part_c_lines, fig.width=7, fig.height=5}
+ggplot(coef_long, aes(x = Year, y = Coefficient, color = Feature, group = Feature)) +
+  geom_line(linewidth = 1.3) +
+  geom_point(size = 2.5) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  scale_x_continuous(breaks = YEARS) +
+  labs(
+    title  = "Logistic Regression Coefficient Trends (2004–2008)",
+    x      = "Year",
+    y      = "Standardised Coefficient",
+    color  = "Feature"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "right")
+```
+
+```{r close_db, include=FALSE}
+dbDisconnect(conn)
+```
